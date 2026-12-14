@@ -15,8 +15,12 @@ from utils.charts import (
 )
 from utils.data_loader import (
     build_fallback_hist_from_pred,
+    build_neon_hybrid_dataset,
     download_from_gdrive,
+    fetch_neon_tables,
+    has_database_url,
     load_local_or_uploaded,
+    sync_recommendations_to_neon,
     validate_and_clean_hist,
     validate_and_clean_pred,
 )
@@ -95,13 +99,28 @@ st.markdown(
 
 
 @st.cache_data(show_spinner=False)
+def load_eval_predictions() -> pd.DataFrame | None:
+    """Muat data evaluasi uji historis (`data/test_predictions.parquet`) untuk grafik akurasi Tab 4."""
+    eval_path = "data/test_predictions.parquet"
+    if not os.path.exists(eval_path):
+        return None
+    try:
+        raw_eval = load_local_or_uploaded(eval_path)
+        df_eval, _, _ = validate_and_clean_pred(raw_eval)
+        return df_eval
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def load_default_datasets():
-    """Muat dataset bawaan dari folder lokal data/ dengan input guardrails."""
+    """Muat dataset hybrid Neon PostgreSQL + CSV historis (atau fallback lokal data/)."""
     raw_pred = load_local_or_uploaded("data/test_predictions.parquet")
     df_pred, ds_json_meta, pred_warnings = validate_and_clean_pred(raw_pred)
 
     using_fallback_hist = False
     hist_label = "data/bina_harja_cleaned.csv"
+    pred_label = "data/test_predictions.parquet"
     if os.path.exists("data/wrangled_full.parquet"):
         raw_hist = load_local_or_uploaded("data/wrangled_full.parquet")
         hist_label = "data/wrangled_full.parquet"
@@ -114,14 +133,42 @@ def load_default_datasets():
         using_fallback_hist = True
 
     df_hist, hist_warnings = validate_and_clean_hist(pd.DataFrame(raw_hist))
+    df_hist_live = df_hist
+    all_warns = hist_warnings + pred_warnings
+    is_neon_active = False
+
+    if has_database_url():
+        try:
+            df_hist, df_hist_live, _, neon_tx_rows, neon_warns = build_neon_hybrid_dataset(df_hist)
+            all_warns = neon_warns + pred_warnings
+            using_fallback_hist = False
+            is_neon_active = True
+            hist_label = f"Neon PostgreSQL (Live Stok + {neon_tx_rows} Item Transaksi) & Historis CSV"
+
+            if os.path.exists("models/restock_model_7d.joblib") and os.path.exists("models/restock_model_14d.joblib"):
+                raw_live = run_live_inference(
+                    df_hist_live,
+                    "models/restock_model_7d.joblib",
+                    "models/restock_model_14d.joblib",
+                )
+                df_pred, ds_json_meta, live_pw = validate_and_clean_pred(raw_live)
+                all_warns = neon_warns + live_pw
+                pred_label = "Inferensi Live Model (.joblib) + Data Neon"
+        except Exception as neon_exc:
+            all_warns.append(
+                f"Koneksi Neon sementara dialihkan ke data lokal ({neon_exc})."
+            )
+
     return (
         df_hist,
+        df_hist_live,
         df_pred,
         ds_json_meta,
-        hist_warnings + pred_warnings,
+        all_warns,
         using_fallback_hist,
         hist_label,
-        "data/test_predictions.parquet",
+        pred_label,
+        is_neon_active,
     )
 
 
@@ -140,21 +187,25 @@ try:
     if st.session_state["custom_data_state"] is not None:
         ds = st.session_state["custom_data_state"]
         df_hist = ds["df_hist"]
+        df_hist_live = ds.get("df_hist_live", df_hist)
         df_pred = ds["df_pred"]
         ds_json_meta = ds["ds_json_meta"]
         all_warnings = ds["warnings"]
         using_fallback_hist = ds["using_fallback_hist"]
         active_hist_label = ds["hist_label"]
         active_pred_label = ds["pred_label"]
+        is_neon_active = ds.get("is_neon_active", False)
     else:
         (
             df_hist,
+            df_hist_live,
             df_pred,
             ds_json_meta,
             all_warnings,
             using_fallback_hist,
             active_hist_label,
             active_pred_label,
+            is_neon_active,
         ) = load_default_datasets()
 except Exception as e:
     st.error(f"⚠️ Gagal memuat atau memvalidasi data: {e}")
@@ -204,8 +255,13 @@ if using_fallback_hist:
 for w in all_warnings:
     st.warning(f"Input Guardrail: {w}")
 
-df_insights = compute_product_insights(df_hist, df_pred, window_ref_date)
+df_insights = compute_product_insights(df_hist_live, df_pred, window_ref_date)
 df_spikes_60d = compute_category_spikes_60d(df_hist, window_ref_date)
+
+neon_sync_ok = False
+neon_sync_msg = "Koneksi Neon belum dikonfigurasi."
+if is_neon_active:
+    neon_sync_ok, neon_sync_msg = sync_recommendations_to_neon(df_insights)
 
 # --- 3. SIDEBAR FILTER DENGAN TOMBOL "TERAPKAN" ---
 st.sidebar.header("🎛️ Filter")
@@ -821,19 +877,38 @@ with tab4:
 
         with st.expander("🔍 Lihat Evaluasi Akurasi Prediksi (Teknis)", expanded=False):
             target_col = "target_7d" if horizon_days == 7 else "target_14d"
-            if target_col in df_pred.columns and "transaction_date" in df_pred.columns:
+            diag_source = df_pred
+            using_eval_ref = False
+            if target_col not in diag_source.columns or "transaction_date" not in diag_source.columns:
+                df_eval_ref = load_eval_predictions()
+                if (
+                    df_eval_ref is not None
+                    and target_col in df_eval_ref.columns
+                    and "transaction_date" in df_eval_ref.columns
+                ):
+                    diag_source = df_eval_ref
+                    using_eval_ref = True
+
+            if target_col in diag_source.columns and "transaction_date" in diag_source.columns:
                 diag = (
-                    df_pred[df_pred["sku"].isin(active_skus)]
+                    diag_source[diag_source["sku"].isin(active_skus)]
                     .groupby("transaction_date", as_index=False)
                     .agg(aktual=(target_col, "sum"), prediksi=(pred_col, "sum"))
                 )
                 if not diag.empty:
                     fig_diag = build_diagnostic_chart(diag, horizon=horizon_days)
                     st.plotly_chart(fig_diag, use_container_width=True, config=PLOTLY_CONFIG)
-                    st.caption(
-                        "Grafik ini membandingkan total penjualan aktual dengan hasil prediksi model pada data uji "
-                        "sebagai referensi akurasi teknis."
-                    )
+                    if using_eval_ref:
+                        st.caption(
+                            "Grafik ini membandingkan total penjualan aktual dengan hasil prediksi model pada data uji "
+                            "historis (`data/test_predictions.parquet`) sebagai referensi akurasi teknis, sementara "
+                            "KPI & rekomendasi di dasbor memakai inferensi live terbaru."
+                        )
+                    else:
+                        st.caption(
+                            "Grafik ini membandingkan total penjualan aktual dengan hasil prediksi model pada data uji "
+                            "sebagai referensi akurasi teknis."
+                        )
                 else:
                     st.info("Tidak ada data evaluasi uji untuk SKU yang sedang dipilih.")
             else:
@@ -927,10 +1002,18 @@ with tab6:
     with st.container(border=True):
         st.markdown("**Status Sumber Data Aktif Saat Ini**")
         status_lines = [
-            f"- **Data Historis:** `{active_hist_label}` ({fmt_int(len(df_hist))} baris • {fmt_date_id(min_hist_date)} s.d. {hist_date_id})",
+            f"- **Data Historis & Stok:** `{active_hist_label}` ({fmt_int(len(df_hist))} baris • {fmt_date_id(min_hist_date)} s.d. {hist_date_id})",
             f"- **Data Prediksi:** `{active_pred_label}` (Acuan Prediksi: {pred_date_id})",
         ]
+        if has_database_url():
+            status_lines.append(f"- **Sinkronisasi Rekomendasi ke Web App (Neon):** {neon_sync_msg}")
         st.markdown("\n".join(status_lines))
+        if has_database_url():
+            if st.button("🔄 Segarkan Data Live Neon Sekarang", key="tab6_refresh_neon"):
+                fetch_neon_tables.clear()
+                load_default_datasets.clear()
+                st.session_state["custom_data_state"] = None
+                st.rerun()
 
     mode_sumber = st.radio(
         "Pilih Mode Sumber Data",
@@ -983,12 +1066,16 @@ with tab6:
         reset_source_btn = st.button("Kembalikan ke Dataset Bawaan", use_container_width=True)
 
     if reset_source_btn:
+        fetch_neon_tables.clear()
+        load_default_datasets.clear()
         st.session_state["custom_data_state"] = None
         st.rerun()
 
     if apply_source_btn:
         try:
             if mode_sumber == "Dataset Bawaan (Folder Lokal data/)":
+                fetch_neon_tables.clear()
+                load_default_datasets.clear()
                 st.session_state["custom_data_state"] = None
                 st.rerun()
 

@@ -1,9 +1,17 @@
 import io
 import json
+import os
 import re
 import requests
 import pandas as pd
 import numpy as np
+import streamlit as st
+
+try:
+    from sqlalchemy import create_engine, text
+except ImportError:
+    create_engine = None
+    text = None
 
 SKU_TO_ID = {f"P{i:04d}": i for i in range(1, 21)}
 
@@ -251,3 +259,257 @@ def validate_and_clean_pred(raw_pred) -> tuple[pd.DataFrame, dict | None, list[s
             df[opt_col] = pd.to_numeric(df[opt_col], errors="coerce").fillna(0).clip(lower=0).round().astype(int)
 
     return df, ds_json_meta, warnings
+
+def get_database_url() -> str | None:
+    """Ambil DATABASE_URL dari Streamlit Secrets atau environment variable secara aman."""
+    env_url = os.environ.get("DATABASE_URL")
+    if env_url and str(env_url).strip():
+        return str(env_url).strip()
+    try:
+        if "DATABASE_URL" in st.secrets:
+            val = st.secrets["DATABASE_URL"]
+            if val and str(val).strip():
+                return str(val).strip()
+    except Exception:
+        pass
+    return None
+
+
+def has_database_url() -> bool:
+    """Periksa apakah kredensial Neon PostgreSQL tersedia."""
+    return get_database_url() is not None
+
+
+@st.cache_resource(show_spinner=False)
+def get_neon_engine():
+    """Buat engine SQLAlchemy dengan pool_pre_ping=True agar tahan idle/suspend Neon."""
+    if create_engine is None:
+        raise ImportError(
+            'Library `SQLAlchemy` belum terinstal. Jalankan `pip install SQLAlchemy "psycopg[binary]"`.'
+        )
+    db_url = get_database_url()
+    if not db_url:
+        raise ValueError("DATABASE_URL belum diatur di Streamlit Secrets.")
+    return create_engine(db_url, pool_pre_ping=True)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_neon_tables() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Tarik master produk (stok live) dan detail transaksi dari Neon PostgreSQL (refresh tiap 60 detik)."""
+    engine = get_neon_engine()
+    df_products = pd.read_sql(
+        """
+        SELECT id, sku, name, category, unit, buy_price, sell_price, stock, min_stock, updated_at
+        FROM products
+        ORDER BY sku ASC
+        """,
+        engine,
+    )
+    df_sales = pd.read_sql(
+        """
+        SELECT
+            t.created_at,
+            p.sku,
+            ti.quantity,
+            ti.buy_price,
+            ti.unit_price,
+            ti.subtotal
+        FROM transaction_items ti
+        JOIN transactions t ON t.id = ti.transaction_id
+        JOIN products p ON p.id = ti.product_id
+        ORDER BY t.created_at ASC
+        """,
+        engine,
+    )
+    return df_products, df_sales
+
+
+def apply_live_stock_snapshot(df_hist: pd.DataFrame, df_products: pd.DataFrame) -> pd.DataFrame:
+    """Buat salinan df_hist dengan nilai stok tanggal terbaru diisi 100% live dari tabel `products` Neon."""
+    df_live = df_hist.copy()
+    if df_live.empty or df_products is None or df_products.empty:
+        return df_live
+
+    prod_meta = (
+        df_products.assign(sku=df_products["sku"].astype(str).str.strip().str.upper())
+        .set_index("sku")["stock"]
+        .to_dict()
+    )
+    latest_date = df_live["transaction_date"].max()
+    latest_mask = df_live["transaction_date"] == latest_date
+    df_live.loc[latest_mask, "stock"] = df_live.loc[latest_mask, "sku"].map(
+        lambda s: int(prod_meta[s]) if s in prod_meta else 0
+    )
+    df_live.loc[latest_mask, "is_stockout"] = (
+        df_live.loc[latest_mask, "stock"] <= 0
+    ).astype(int)
+    return df_live
+
+
+def build_neon_hybrid_dataset(
+    base_hist_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, int, list[str]]:
+    """
+    Gabungkan riwayat penjualan CSV dengan transaksi baru & stok terkini 100% live dari Neon.
+
+    Mengembalikan dua versi DataFrame historis agar tidak menimbulkan artefak stok habis palsu:
+    - df_hist_clean: Riwayat penjualan & stok historis utuh (untuk KPI Kejadian Stok Habis & Tab 4 Risiko Stok Habis).
+    - df_hist_live: Salinan df_hist_clean dengan stok tanggal terbaru memakai stok live Neon (untuk model ML & prioritas restok).
+    """
+    df_products, df_sales_raw = fetch_neon_tables()
+    if df_products.empty:
+        raise ValueError("Tabel `products` di Neon masih kosong (0 baris).")
+
+    df_products = df_products.copy()
+    df_products["sku"] = df_products["sku"].astype(str).str.strip().str.upper()
+
+    prod_meta = df_products.set_index("sku").to_dict(orient="index")
+    active_skus = df_products["sku"].tolist()
+
+    df_csv = base_hist_df.copy()
+    brand_map = {}
+    if "brand" in df_csv.columns:
+        brand_map = df_csv.dropna(subset=["brand"]).groupby("sku")["brand"].last().to_dict()
+    for sku, _, brand, _ in DEFAULT_CATALOG:
+        brand_map.setdefault(sku, brand)
+
+    neon_tx_rows = len(df_sales_raw)
+
+    if not df_sales_raw.empty:
+        sales = df_sales_raw.copy()
+        sales["sku"] = sales["sku"].astype(str).str.strip().str.upper()
+        sales["transaction_date"] = (
+            pd.to_datetime(sales["created_at"], utc=True)
+            .dt.tz_convert("Asia/Jakarta")
+            .dt.tz_localize(None)
+            .dt.normalize()
+        )
+        sales["quantity"] = pd.to_numeric(sales["quantity"], errors="coerce").fillna(0)
+        sales["buy_price"] = pd.to_numeric(sales["buy_price"], errors="coerce").fillna(0)
+        sales["subtotal"] = pd.to_numeric(sales["subtotal"], errors="coerce").fillna(0)
+        sales["line_cost"] = sales["buy_price"] * sales["quantity"]
+
+        daily_neon = (
+            sales.groupby(["sku", "transaction_date"], as_index=False)
+            .agg(
+                units_sold=("quantity", "sum"),
+                total_revenue=("subtotal", "sum"),
+                total_cost=("line_cost", "sum"),
+            )
+        )
+
+        neon_min_date = daily_neon["transaction_date"].min()
+        neon_max_date = daily_neon["transaction_date"].max()
+        csv_max_date = df_csv["transaction_date"].max()
+
+        if pd.notna(csv_max_date) and (neon_min_date - csv_max_date).days > 1:
+            shift_delta = (neon_min_date - pd.Timedelta(days=1)) - csv_max_date
+            df_csv["transaction_date"] = df_csv["transaction_date"] + shift_delta
+
+        df_csv_past = df_csv[df_csv["transaction_date"] < neon_min_date].copy()
+
+        neon_dates = pd.date_range(start=neon_min_date, end=neon_max_date, freq="D")
+        grid = pd.MultiIndex.from_product(
+            [active_skus, neon_dates], names=["sku", "transaction_date"]
+        ).to_frame(index=False)
+
+        neon_grid = grid.merge(daily_neon, on=["sku", "transaction_date"], how="left")
+        neon_grid["units_sold"] = neon_grid["units_sold"].fillna(0).round().astype(int)
+        neon_grid["total_revenue"] = neon_grid["total_revenue"].fillna(0)
+        neon_grid["total_cost"] = neon_grid["total_cost"].fillna(0)
+        neon_grid["total_revenue_net"] = neon_grid["total_revenue"]
+        neon_grid["gross_profit"] = (neon_grid["total_revenue"] - neon_grid["total_cost"]).clip(lower=0)
+        neon_grid["discount_pct"] = 0
+        neon_grid["is_promo_or_holiday"] = neon_grid["transaction_date"].dt.dayofweek.isin([5, 6]).astype(int)
+        neon_grid["name"] = neon_grid["sku"].map(lambda s: prod_meta.get(s, {}).get("name", s))
+        neon_grid["brand"] = neon_grid["sku"].map(lambda s: brand_map.get(s, ""))
+        neon_grid["category"] = neon_grid["sku"].map(lambda s: prod_meta.get(s, {}).get("category", "Lainnya"))
+        neon_grid["cost_price"] = neon_grid["sku"].map(lambda s: int(prod_meta.get(s, {}).get("buy_price", 0)))
+        neon_grid["selling_price"] = neon_grid["sku"].map(lambda s: int(prod_meta.get(s, {}).get("sell_price", 0)))
+
+        # Di tabel products Neon, `stock` adalah sisa stok terkini SETELAH transaksi berjalan.
+        # Untuk catatan historis harian (stok awal hari), tambahkan units_sold agar (stock - units_sold) == sisa stok aktual.
+        live_stock_series = neon_grid["sku"].map(lambda s: int(prod_meta.get(s, {}).get("stock", 0)))
+        neon_grid["stock"] = live_stock_series + neon_grid["units_sold"]
+        neon_grid["is_stockout"] = (live_stock_series <= 0).astype(int)
+
+        df_combined = pd.concat([df_csv_past, neon_grid], ignore_index=True)
+    else:
+        # Tidak menimpa stok historis CSV saat tabel transaksi Neon masih kosong
+        df_combined = df_csv.copy()
+
+    df_combined["name"] = df_combined["sku"].map(
+        lambda s: prod_meta[s]["name"] if s in prod_meta else s
+    )
+    df_combined["category"] = df_combined["sku"].map(
+        lambda s: prod_meta[s]["category"] if s in prod_meta else "Lainnya"
+    )
+    df_combined["cost_price"] = df_combined["sku"].map(
+        lambda s: int(prod_meta[s]["buy_price"]) if s in prod_meta else 0
+    )
+    df_combined["selling_price"] = df_combined["sku"].map(
+        lambda s: int(prod_meta[s]["sell_price"]) if s in prod_meta else 0
+    )
+
+    df_hist_clean, warnings = validate_and_clean_hist(df_combined)
+    df_hist_live = apply_live_stock_snapshot(df_hist_clean, df_products)
+    return df_hist_clean, df_hist_live, df_products, neon_tx_rows, warnings
+
+
+def sync_recommendations_to_neon(df_insights: pd.DataFrame) -> tuple[bool, str]:
+    """Simpan hasil prediksi & rekomendasi restok 7 hari ke tabel `restock_recommendations` di Neon."""
+    if not has_database_url() or create_engine is None or text is None:
+        return False, "Koneksi Neon belum aktif."
+    if df_insights is None or df_insights.empty:
+        return False, "Data rekomendasi kosong."
+
+    try:
+        engine = get_neon_engine()
+        with engine.begin() as conn:
+            table_exists = conn.execute(
+                text("SELECT to_regclass('public.restock_recommendations')")
+            ).scalar()
+            if table_exists is None:
+                return False, "Menunggu migrasi tabel `restock_recommendations` dari tim Full-stack."
+
+            upsert_sql = text(
+                """
+                INSERT INTO restock_recommendations (
+                    sku,
+                    predicted_units_7d,
+                    recommended_restock_qty_7d,
+                    suggested_min_stock,
+                    restock_priority,
+                    updated_at
+                )
+                VALUES (
+                    :sku,
+                    :predicted_units_7d,
+                    :recommended_restock_qty_7d,
+                    :suggested_min_stock,
+                    :restock_priority,
+                    NOW()
+                )
+                ON CONFLICT (sku) DO UPDATE SET
+                    predicted_units_7d = EXCLUDED.predicted_units_7d,
+                    recommended_restock_qty_7d = EXCLUDED.recommended_restock_qty_7d,
+                    suggested_min_stock = EXCLUDED.suggested_min_stock,
+                    restock_priority = EXCLUDED.restock_priority,
+                    updated_at = NOW();
+                """
+            )
+
+            records = []
+            for _, row in df_insights.iterrows():
+                records.append({
+                    "sku": str(row["sku"]).strip().upper(),
+                    "predicted_units_7d": int(round(float(row.get("predicted_units_7d", 0)))),
+                    "recommended_restock_qty_7d": int(round(float(row.get("recommended_restock_qty_7d", 0)))),
+                    "suggested_min_stock": int(round(float(row.get("suggested_min_stock_threshold", 0)))),
+                    "restock_priority": str(row.get("restock_priority", "AMAN")),
+                })
+            conn.execute(upsert_sql, records)
+
+        return True, f"Tersinkron ke Neon ({len(records)} SKU di tabel `restock_recommendations`)."
+    except Exception as exc:
+        return False, f"Gagal menyinkronkan ke Neon: {exc}"
