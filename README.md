@@ -4,7 +4,7 @@ Paket ini sudah berisi seluruh kode aplikasi Streamlit serta artefak `test_predi
 
 ## Cara Menjalankan di Windows (Super Praktis)
 
-1. **Ekstrak** file `dashboard-bina-harja.zip` ini ke laptop kamu.
+1. **Ekstrak** file `dashboard-toko-bina-harja-main.zip` ini ke laptop kamu.
 2. *(Opsional tapi disarankan)* Salin file `bina_harja_cleaned.csv` (atau `wrangled_full.parquet`) dari Google Drive kamu ke dalam folder `data/`.
    - Jika belum disalin pun, aplikasi tetap bisa langsung dijalankan dalam mode pratinjau otomatis atau kamu bisa mengunggah `bina_harja_cleaned.csv` langsung lewat menu **Pembaruan Data Berkala** di dalam aplikasi.
 3. **Jalankan aplikasi:**
