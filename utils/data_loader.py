@@ -157,8 +157,11 @@ def build_fallback_hist_from_pred(df_pred: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def validate_and_clean_hist(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    """Input guardrails untuk data historis (bina_harja_cleaned.csv / wrangled_full.parquet)."""
+def validate_and_clean_hist(
+    df: pd.DataFrame,
+    sku_id_map: dict[str, int] | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Input guardrails untuk data historis (bina_harja_cleaned.csv / wrangled_full.parquet / Neon)."""
     warnings = []
     df = df.copy()
 
@@ -173,10 +176,22 @@ def validate_and_clean_hist(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
         df = df.dropna(subset=["transaction_date"])
 
     df["sku"] = df["sku"].astype(str).str.strip().str.upper()
-    df["product_id"] = df["sku"].map(SKU_TO_ID)
-    unmapped = int(df["product_id"].isna().sum())
-    if unmapped > 0:
-        warnings.append(f"{unmapped} baris memiliki SKU di luar rentang kesepakatan P0001–P0020.")
+
+    # Pemetaan product_id dinamis: prioritaskan ID dari database Neon (`sku_id_map`),
+    # lalu fallback ke SKU_TO_ID bawaan, dan beri ID berurutan otomatis untuk SKU baru lainnya.
+    resolved_map = dict(SKU_TO_ID)
+    if sku_id_map:
+        for k, v in sku_id_map.items():
+            if pd.notna(v):
+                resolved_map[str(k).strip().upper()] = int(v)
+
+    unknown_skus = sorted(s for s in df["sku"].unique() if s not in resolved_map)
+    next_id = max(resolved_map.values(), default=0) + 1
+    for s in unknown_skus:
+        resolved_map[s] = next_id
+        next_id += 1
+
+    df["product_id"] = df["sku"].map(resolved_map).astype(int)
 
     dup_count = int(df.duplicated(subset=["sku", "transaction_date"]).sum())
     if dup_count > 0:
@@ -435,8 +450,38 @@ def build_neon_hybrid_dataset(
 
         df_combined = pd.concat([df_csv_past, neon_grid], ignore_index=True)
     else:
-        # Tidak menimpa stok historis CSV saat tabel transaksi Neon masih kosong
+        # Tidak menimpa stok historis CSV saat tabel transaksi Neon masih kosong,
+        # namun tetap menyertakan produk baru yang ditambahkan di tabel `products` Neon.
         df_combined = df_csv.copy()
+        csv_skus = set(df_combined["sku"].astype(str).str.strip().str.upper().unique())
+        new_neon_skus = [s for s in active_skus if s not in csv_skus]
+        if new_neon_skus:
+            ref_date = df_combined["transaction_date"].max()
+            if pd.isna(ref_date):
+                ref_date = pd.Timestamp.now(tz="Asia/Jakarta").tz_localize(None).normalize()
+            new_rows = []
+            for s in new_neon_skus:
+                meta_s = prod_meta.get(s, {})
+                stk = int(meta_s.get("stock", 0))
+                new_rows.append({
+                    "transaction_date": ref_date,
+                    "sku": s,
+                    "name": meta_s.get("name", s),
+                    "brand": brand_map.get(s, ""),
+                    "category": meta_s.get("category", "Lainnya"),
+                    "cost_price": int(meta_s.get("buy_price", 0)),
+                    "selling_price": int(meta_s.get("sell_price", 0)),
+                    "stock": stk,
+                    "units_sold": 0,
+                    "discount_pct": 0,
+                    "is_promo_or_holiday": int(pd.Timestamp(ref_date).dayofweek in [5, 6]),
+                    "is_stockout": int(stk <= 0),
+                    "total_revenue": 0,
+                    "total_revenue_net": 0,
+                    "total_cost": 0,
+                    "gross_profit": 0,
+                })
+            df_combined = pd.concat([df_combined, pd.DataFrame(new_rows)], ignore_index=True)
 
     df_combined["name"] = df_combined["sku"].map(
         lambda s: prod_meta[s]["name"] if s in prod_meta else s
@@ -451,7 +496,10 @@ def build_neon_hybrid_dataset(
         lambda s: int(prod_meta[s]["sell_price"]) if s in prod_meta else 0
     )
 
-    df_hist_clean, warnings = validate_and_clean_hist(df_combined)
+    neon_sku_id_map = {
+        s: int(meta["id"]) for s, meta in prod_meta.items() if "id" in meta and pd.notna(meta["id"])
+    }
+    df_hist_clean, warnings = validate_and_clean_hist(df_combined, sku_id_map=neon_sku_id_map)
     df_hist_live = apply_live_stock_snapshot(df_hist_clean, df_products)
     return df_hist_clean, df_hist_live, df_products, neon_tx_rows, warnings
 
