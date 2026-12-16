@@ -60,8 +60,8 @@ Fitur utama aplikasi:
 ## 4. Tautan & Cara Memuat Model Machine Learning
 Model prediksi permintaan 7 hari dan 14 hari sudah disertakan langsung di dalam repositori ini dan dapat diunduh melalui tautan berikut:
 
-- **Model Prediksi 7 Hari (`restock_model_7d.joblib`):** `https://github.com/msidiqf/dashboard-toko-bina-harja/raw/main/models/restock_model_7d.joblib`
-- **Model Prediksi 14 Hari (`restock_model_14d.joblib`):** `https://github.com/msidiqf/dashboard-toko-bina-harja/raw/main/models/restock_model_14d.joblib`
+- **Model Prediksi 7 Hari (`restock_model_7d.joblib`):** [Unduh restock_model_7d.joblib](https://github.com/msidiqf/dashboard-toko-bina-harja/raw/main/models/restock_model_7d.joblib)
+- **Model Prediksi 14 Hari (`restock_model_14d.joblib`):** [Unduh restock_model_14d.joblib](https://github.com/msidiqf/dashboard-toko-bina-harja/raw/main/models/restock_model_14d.joblib)
 - **Kode Pelatihan Model:** `notebooks/Tugas_7_Data_Splitting_Bina_Harja.ipynb`, `notebooks/Ver2_Tugas_8_Menambah_fitur_tambahan.ipynb`, `notebooks/Ver3_Tugas_9_Pengembangan_Model_Prediksi.ipynb`, `notebooks/ver3_Tugas_10_Evaluasi_Model_Prediksi.ipynb`, `notebooks/Tugas_11_Perbandingan_Hasil_Model_Prediksi.ipynb`, dan `notebooks/Tugas_12_Validasi_Akhir.ipynb`
 
 ### Cara Memuat (*Load*) & Menjalankan Inferensi Model
